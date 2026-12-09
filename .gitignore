@@ -1,0 +1,12 @@
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# secrets
+.env
+*.pem
+
+# mlflow
+mlruns/

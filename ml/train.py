@@ -25,6 +25,8 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, classification_report, f1_score
 from sklearn.pipeline import make_pipeline
 
+from ml.registry import register_run
+
 EXPERIMENT = os.environ.get("MLFLOW_EXPERIMENT", "banking-intent")
 DATA_DIR = Path("data")
 TEXT_COL = "text"
@@ -81,13 +83,18 @@ def build_model(params: Params):
     )
 
 
-def train_and_log(dataset_version: str, params: Params, run_name: str | None = None) -> TrainResult:
+def train_and_log(
+    dataset_version: str,
+    params: Params,
+    run_name: str | None = None,
+    nested: bool = False,
+) -> TrainResult:
     train_path = DATA_DIR / f"train_{dataset_version}.csv"
     eval_path = DATA_DIR / "eval.csv"
     train, evaluation = pd.read_csv(train_path), pd.read_csv(eval_path)
 
     mlflow.set_experiment(EXPERIMENT)
-    with mlflow.start_run(run_name=run_name) as run:
+    with mlflow.start_run(run_name=run_name, nested=nested) as run:
         tags = {
             "git_sha": git_sha(),
             "git_dirty": str(git_is_dirty()),
@@ -138,8 +145,6 @@ def main() -> None:
     print(f"macro_f1={result.metrics['macro_f1']:.4f} accuracy={result.metrics['accuracy']:.4f}")
 
     if args.register:
-        from ml.registry import register_run  # imported here so plain training needs no registry
-
         version = register_run(
             result.run_id,
             tags={

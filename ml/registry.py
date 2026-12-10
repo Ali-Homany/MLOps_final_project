@@ -3,9 +3,11 @@
 The tracking server comes from the MLFLOW_TRACKING_URI environment variable
 (plus MLFLOW_TRACKING_USERNAME / MLFLOW_TRACKING_PASSWORD for DagsHub).
 
+A version that passed the CT gates carries the tag approved=true.
+
 CLI:
     python -m ml.registry champion                    # show the current champion version
-    python -m ml.registry set-champion --version 3    # move the alias (also used for rollback)
+    python -m ml.registry set-champion --version 3    # move the alias manually
 """
 import argparse
 import os
@@ -16,6 +18,7 @@ from mlflow.exceptions import MlflowException
 
 MODEL_NAME = os.environ.get("MODEL_NAME", "banking-intent-classifier")
 CHAMPION_ALIAS = "champion"
+APPROVED_TAG = "approved"
 
 
 def register_run(run_id: str, name: str = MODEL_NAME, tags: dict | None = None) -> int:
@@ -40,6 +43,19 @@ def get_champion_version(name: str = MODEL_NAME) -> int | None:
         if exc.error_code == "RESOURCE_DOES_NOT_EXIST":
             return None
         raise  # auth or network problems must not look like "no champion"
+
+
+def version_tags(version: int, name: str = MODEL_NAME) -> dict:
+    return dict(MlflowClient().get_model_version(name, str(version)).tags)
+
+
+def write_github_outputs(**values) -> None:
+    """Expose values to later GitHub Actions steps (no-op outside Actions)."""
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.writelines(f"{key}={'' if value is None else value}\n" for key, value in values.items())
 
 
 def main() -> None:

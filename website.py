@@ -39,7 +39,19 @@ def predict(text: str) -> list[tuple[str, float]]:
         key=lambda x: x[1],
         reverse=True,
     )
+import math
 
+def should_promote(candidate: dict, champion: dict | None,
+                   min_f1_gain: float = 0.005, max_accuracy_drop: float = 0.01) -> bool:
+    """Promote only if macro F1 improves enough and accuracy doesn't drop too much."""
+    if champion is None:
+        return True
+    values = [candidate["macro_f1"], candidate["accuracy"],
+              champion["macro_f1"], champion["accuracy"]]
+    if not all(math.isfinite(v) for v in values):
+        return False
+    return (candidate["macro_f1"] - champion["macro_f1"] >= min_f1_gain
+            and champion["accuracy"] - candidate["accuracy"] <= max_accuracy_drop)
 
 @app.post("/api/classify")
 def classify(q: Query):

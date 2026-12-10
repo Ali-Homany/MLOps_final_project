@@ -14,21 +14,7 @@ import mlflow
 from mlflow import MlflowClient
 from mlflow.exceptions import MlflowException
 
-# ---- need to remove later ---------------------------------------------------------
-MLFLOW_TRACKING_URI = "https://dagshub.com/Ali-Homany/MLOps_final_project.mlflow"
-MLFLOW_TRACKING_USERNAME = "Ali-Homany"
-MLFLOW_TRACKING_PASSWORD = "dagshub26"
-MODEL_URI = "models:/banking-intent-classifier-dev2@champion"
-# -----------------------------------------------------------------------------
-
-os.environ["MLFLOW_TRACKING_USERNAME"] = MLFLOW_TRACKING_USERNAME
-os.environ["MLFLOW_TRACKING_PASSWORD"] = MLFLOW_TRACKING_PASSWORD
-mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
-
-#model = mlflow.sklearn.load_model(MODEL_URI)
-
-
-MODEL_NAME = os.environ.get("MODEL_NAME", "banking-intent-classifier-dev") #add -dev?
+MODEL_NAME = os.environ.get("MODEL_NAME", "banking-intent-classifier")
 CHAMPION_ALIAS = "champion"
 
 

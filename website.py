@@ -6,16 +6,18 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-# ---- FILL THESE IN ---------------------------------------------------------
-MLFLOW_TRACKING_URI = "https://dagshub.com/Ali-Homany/MLOps_final_project.mlflow"
-MLFLOW_TRACKING_USERNAME = "Ali-Homany"
-MLFLOW_TRACKING_PASSWORD = "dagshub26"
-MODEL_URI = "models:/banking-intent-classifier-dev@champion"
-# -----------------------------------------------------------------------------
+# Configuration comes from environment variables (a local .env file, GitHub secrets
+# or Render env vars). MLflow reads MLFLOW_TRACKING_URI, MLFLOW_TRACKING_USERNAME
+# and MLFLOW_TRACKING_PASSWORD from the environment by itself.
+try:
+    from dotenv import load_dotenv
 
-os.environ["MLFLOW_TRACKING_USERNAME"] = MLFLOW_TRACKING_USERNAME
-os.environ["MLFLOW_TRACKING_PASSWORD"] = MLFLOW_TRACKING_PASSWORD
-mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
+    load_dotenv(override=False)  # local development only; real env vars win
+except ImportError:
+    pass  # python-dotenv is not installed in production; env vars are set there
+
+MODEL_NAME = os.environ.get("MODEL_NAME", "banking-intent-classifier")
+MODEL_URI = os.environ.get("MODEL_URI") or f"models:/{MODEL_NAME}@champion"
 
 model = mlflow.sklearn.load_model(MODEL_URI)  # loaded once at startup
 info = mlflow.models.get_model_info(MODEL_URI)

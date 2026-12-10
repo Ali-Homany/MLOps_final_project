@@ -1,10 +1,9 @@
-"""Tests for app.py. Put this file next to app.py and run: pytest
+"""Tests for app/website.py. Run from the repo root: pytest tests/
 
 MLflow is replaced with a tiny in-memory model, so no server, credentials or
 network are needed (works the same locally and in CI).
 """
 import importlib.util
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +16,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 
-APP_DIR = Path(__file__).resolve().parent
+APP_DIR = Path(__file__).resolve().parents[1] / "app"
 
 TRAIN = [
     ("my card has not arrived", "card_arrival"),
@@ -35,13 +34,11 @@ LABELS = {label for _, label in TRAIN}
 
 @pytest.fixture
 def loaded(monkeypatch):
-    """Import app.py with MLflow faked. Returns (module, TestClient, URIs loaded)."""
+    """Import app/website.py with MLflow faked. Returns (module, TestClient, URIs loaded)."""
     texts, labels = zip(*TRAIN)
     fake_model = make_pipeline(TfidfVectorizer(), LogisticRegression(max_iter=200)).fit(texts, labels)
     uris = []
 
-    monkeypatch.chdir(APP_DIR)                      # app.py mounts ./static
-    monkeypatch.syspath_prepend(str(APP_DIR))
     monkeypatch.setattr(mlflow, "set_tracking_uri", lambda uri: None)
     monkeypatch.setattr(mlflow.sklearn, "load_model", lambda uri: uris.append(uri) or fake_model)
     monkeypatch.setattr(mlflow.models, "get_model_info",

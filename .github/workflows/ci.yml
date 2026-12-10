@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       IMAGE: banking-web:ci
-      MODEL_DIR: ${{ runner.temp }}/ci-model
+      MODEL_DIR: /tmp/ci-model  # the runner context is not allowed in job-level env
     steps:
       - uses: actions/checkout@v4
 

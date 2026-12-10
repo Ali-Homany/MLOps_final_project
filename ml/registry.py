@@ -18,17 +18,17 @@ from mlflow.exceptions import MlflowException
 MLFLOW_TRACKING_URI = "https://dagshub.com/Ali-Homany/MLOps_final_project.mlflow"
 MLFLOW_TRACKING_USERNAME = "Ali-Homany"
 MLFLOW_TRACKING_PASSWORD = "dagshub26"
-MODEL_URI = "models:/banking-intent-classifier-dev@champion"
+MODEL_URI = "models:/banking-intent-classifier-dev2@champion"
 # -----------------------------------------------------------------------------
 
 os.environ["MLFLOW_TRACKING_USERNAME"] = MLFLOW_TRACKING_USERNAME
 os.environ["MLFLOW_TRACKING_PASSWORD"] = MLFLOW_TRACKING_PASSWORD
 mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
 
-model = mlflow.sklearn.load_model(MODEL_URI)
+#model = mlflow.sklearn.load_model(MODEL_URI)
 
 
-MODEL_NAME = os.environ.get("MODEL_NAME", "banking-intent-classifier") #add -dev?
+MODEL_NAME = os.environ.get("MODEL_NAME", "banking-intent-classifier-dev") #add -dev?
 CHAMPION_ALIAS = "champion"
 
 
@@ -62,14 +62,17 @@ def main() -> None:
     sub.add_parser("champion", help="print the current champion version")
     setter = sub.add_parser("set-champion", help="move the champion alias")
     setter.add_argument("--version", type=int, required=True)
+    reg = sub.add_parser("register", help="register an existing run's model as a new version")
+    reg.add_argument("--run-id", required=True)
     args = parser.parse_args()
 
-    if args.command == "champion":
-        print(f"{MODEL_NAME}@{CHAMPION_ALIAS} -> version {get_champion_version()}")
-    else:
+    if args.command == "register":
+        print(f"registered {MODEL_NAME} -> version {register_run(args.run_id)}")
+    elif args.command == "set-champion":
         set_champion(args.version)
         print(f"{MODEL_NAME}@{CHAMPION_ALIAS} -> version {get_champion_version()}")
-
+    else:
+        print(f"{MODEL_NAME}@{CHAMPION_ALIAS} -> version {get_champion_version()}")
 
 if __name__ == "__main__":
     main()

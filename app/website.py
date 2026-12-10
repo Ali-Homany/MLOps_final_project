@@ -1,4 +1,6 @@
+import math
 import os
+from pathlib import Path
 
 import mlflow
 from fastapi import FastAPI
@@ -15,6 +17,8 @@ try:
     load_dotenv(override=False)  # local development only; real env vars win
 except ImportError:
     pass  # python-dotenv is not installed in production; env vars are set there
+
+STATIC_DIR = Path(__file__).parent / "static"  # works from any working directory
 
 MODEL_NAME = os.environ.get("MODEL_NAME", "banking-intent-classifier")
 MODEL_URI = os.environ.get("MODEL_URI") or f"models:/{MODEL_NAME}@champion"
@@ -41,7 +45,7 @@ def predict(text: str) -> list[tuple[str, float]]:
         key=lambda x: x[1],
         reverse=True,
     )
-import math
+
 
 def should_promote(candidate: dict, champion: dict | None,
                    min_f1_gain: float = 0.005, max_accuracy_drop: float = 0.01) -> bool:
@@ -55,6 +59,7 @@ def should_promote(candidate: dict, champion: dict | None,
     return (candidate["macro_f1"] - champion["macro_f1"] >= min_f1_gain
             and champion["accuracy"] - candidate["accuracy"] <= max_accuracy_drop)
 
+
 @app.post("/api/classify")
 def classify(q: Query):
     ranked = predict(q.text.strip())[:5]
@@ -67,7 +72,7 @@ def classify(q: Query):
 
 @app.get("/")
 def index():
-    return FileResponse("static/index.html")
+    return FileResponse(STATIC_DIR / "index.html")
 
 
-app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

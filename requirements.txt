@@ -2,3 +2,4 @@ fastapi
 uvicorn
 mlflow-skinny<3
 scikit-learn
+mlflow

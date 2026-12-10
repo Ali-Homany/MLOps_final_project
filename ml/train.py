@@ -10,6 +10,7 @@ Usage:
     python -m ml.train --dataset-version v1 --run-name baseline --register
     python -m ml.train --dataset-version v2 --run-name candidate --C 20 --ngram-max 2 --sublinear-tf
 """
+
 import argparse
 import os
 import re
@@ -24,7 +25,17 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, classification_report, f1_score
 from sklearn.pipeline import make_pipeline
+MLFLOW_TRACKING_URI = "https://dagshub.com/Ali-Homany/MLOps_final_project.mlflow"
+MLFLOW_TRACKING_USERNAME = "Ali-Homany"
+MLFLOW_TRACKING_PASSWORD = "dagshub26"
+MODEL_URI = "models:/banking-intent-classifier-dev@champion"
+# -----------------------------------------------------------------------------
 
+os.environ["MLFLOW_TRACKING_USERNAME"] = MLFLOW_TRACKING_USERNAME
+os.environ["MLFLOW_TRACKING_PASSWORD"] = MLFLOW_TRACKING_PASSWORD
+mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
+
+model = mlflow.sklearn.load_model(MODEL_URI)
 EXPERIMENT = os.environ.get("MLFLOW_EXPERIMENT", "banking-intent")
 DATA_DIR = Path("data")
 TEXT_COL = "text"

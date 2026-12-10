@@ -1,0 +1,85 @@
+name: CI
+
+# Runs on every pull request into dev, staging or main.
+# Both jobs must pass before the PR can be merged (set them as required checks).
+on:
+  pull_request:
+    branches: [dev, staging, main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    name: Lint & unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Unit tests
+        run: python -m pytest -q tests/
+
+  container-smoke-test:
+    name: Docker build & smoke test
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: banking-web:ci
+      MODEL_DIR: ${{ runner.temp }}/ci-model
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t "$IMAGE" .
+
+      # Built inside the image so the model uses the same mlflow/scikit-learn versions as the app.
+      - name: Create test model
+        run: |
+          mkdir -p "$MODEL_DIR"
+          docker run --rm \
+            -v "$PWD/scripts:/scripts:ro" \
+            -v "$MODEL_DIR:/out" \
+            "$IMAGE" python /scripts/make_test_model.py /out/model
+
+      - name: Start container with the test model
+        run: |
+          docker run -d --name app -p 8000:8000 \
+            -e MODEL_URI=/model \
+            -v "$MODEL_DIR/model:/model:ro" \
+            "$IMAGE"
+
+      - name: Wait until the app responds
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8000/ > /dev/null; then echo "app is up"; exit 0; fi
+            sleep 2
+          done
+          echo "app did not start in time"; exit 1
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          resp=$(curl -fsS -X POST http://localhost:8000/api/classify \
+            -H "Content-Type: application/json" -d '{"text": "my card has not arrived"}')
+          echo "response: $resp"
+          echo "$resp" | python3 -c 'import json, sys; b = json.load(sys.stdin); assert b["intent"] == "card_arrival", b'
+
+          code=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://localhost:8000/api/classify \
+            -H "Content-Type: application/json" -d '{"text": ""}')
+          echo "empty text -> HTTP $code"
+          test "$code" = "422"
+
+      - name: Container logs
+        if: always()
+        run: docker logs app || true

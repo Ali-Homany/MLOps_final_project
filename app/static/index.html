@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Banking77 intent classifier</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600&family=Young+Serif&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --straw: #ecd6ad;
+    --straw-deep: #e2c78f;
+    --paper: #fbf4e6;
+    --espresso: #3a2418;
+    --muted: #7d6450;
+    --madder: #a3302a;
+    --ochre: #cf8f1f;
+    --line: #dcc59a;
+    --serif: "Young Serif", Georgia, serif;
+    --sans: "Hanken Grotesk", system-ui, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --straw: #2a1b14;
+      --straw-deep: #231610;
+      --paper: #3a271d;
+      --espresso: #f4e4c8;
+      --muted: #b89b80;
+      --madder: #e0685c;
+      --ochre: #e0a23a;
+      --line: #55392a;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    font-family: var(--sans);
+    color: var(--espresso);
+    background: radial-gradient(1200px 600px at 50% -10%, var(--straw), var(--straw-deep));
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    padding: 32px 16px;
+  }
+  main { width: 100%; max-width: 640px; }
+  h1 {
+    font-family: var(--serif);
+    font-weight: 400;
+    font-size: clamp(28px, 5vw, 40px);
+    line-height: 1.15;
+    margin: 0 0 8px;
+  }
+  .sub { color: var(--muted); margin: 0 0 24px; line-height: 1.5; }
+  .panel {
+    background: var(--paper);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 18px;
+    box-shadow: 0 1px 0 var(--line), 0 18px 40px -24px rgba(58, 36, 24, .45);
+  }
+  textarea {
+    width: 100%;
+    min-height: 150px;
+    resize: vertical;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 17px;
+    line-height: 1.55;
+    outline: none;
+  }
+  textarea::placeholder { color: var(--muted); opacity: .7; }
+  .bar {
+    display: flex; align-items: center; gap: 10px;
+    border-top: 1px solid var(--line);
+    padding-top: 14px; margin-top: 8px;
+  }
+  .count { color: var(--muted); font-size: 13px; margin-right: auto; }
+  button {
+    font: inherit; font-size: 14px; font-weight: 500;
+    border-radius: 8px; padding: 9px 14px; cursor: pointer;
+    border: 1px solid var(--line); background: transparent; color: var(--espresso);
+  }
+  button:hover { background: var(--straw); }
+  button.primary { background: var(--madder); border-color: var(--madder); color: #fff7ec; }
+  button.primary:hover { filter: brightness(1.08); }
+  button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible, textarea:focus-visible { outline: 2px solid var(--ochre); outline-offset: 2px; }
+  .hint { color: var(--muted); font-size: 12.5px; margin: 10px 2px 0; }
+
+  #result { margin-top: 22px; }
+  .result-card { animation: pop .25s ease-out; }
+  @keyframes pop { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { .result-card { animation: none; } }
+  .intent { font-family: var(--serif); font-size: clamp(26px, 5vw, 34px); margin: 0 0 2px; word-break: break-word; }
+  .conf { color: var(--muted); margin: 0 0 16px; }
+  .row { display: grid; grid-template-columns: 1fr 52px; gap: 10px; align-items: center; margin: 9px 0; font-size: 14px; }
+  .track { height: 6px; background: var(--straw); border-radius: 99px; margin-top: 5px; overflow: hidden; }
+  .fill { height: 100%; background: var(--ochre); border-radius: 99px; transition: width .4s ease; }
+  .row:first-of-type .fill { background: var(--madder); }
+  .pct { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .error { color: var(--madder); }
+</style>
+</head>
+<body>
+<main>
+  <h1>What is this customer asking for?</h1>
+  <p class="sub">Paste or type a banking message and the model will label the intent.</p>
+
+  <div class="panel">
+    <textarea id="text" maxlength="2000" autofocus
+      placeholder="e.g. My card still hasn't arrived after two weeks"></textarea>
+    <div class="bar">
+      <span class="count" id="count">0 / 2000</span>
+      <button id="paste" type="button">Paste</button>
+      <button id="clear" type="button">Clear</button>
+      <button id="go" class="primary" type="button" disabled>Classify</button>
+    </div>
+  </div>
+  <p class="hint">Press Ctrl+Enter (Cmd+Enter on Mac) to classify.</p>
+
+  <div id="result" aria-live="polite"></div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const box = $("text"), go = $("go"), out = $("result");
+
+const pretty = s => s.replace(/_/g, " ").replace(/^./, c => c.toUpperCase());
+const pct = n => (n * 100).toFixed(n < 0.1 ? 1 : 0) + "%";
+
+function sync() {
+  $("count").textContent = box.value.length + " / 2000";
+  go.disabled = !box.value.trim();
+}
+
+async function classify() {
+  const text = box.value.trim();
+  if (!text) return;
+  go.disabled = true; go.textContent = "Classifying";
+  try {
+    const r = await fetch("/api/classify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    if (!r.ok) throw new Error("Server returned " + r.status);
+    render(await r.json());
+  } catch (e) {
+    out.innerHTML = `<p class="error">Could not classify: ${e.message}. Check that the backend is running.</p>`;
+  } finally {
+    go.textContent = "Classify"; sync();
+  }
+}
+
+function render(d) {
+  const rows = d.top.map(t => `
+    <div class="row">
+      <div>${pretty(t.label)}<div class="track"><div class="fill" style="width:${t.score * 100}%"></div></div></div>
+      <div class="pct">${pct(t.score)}</div>
+    </div>`).join("");
+  out.innerHTML = `
+    <div class="panel result-card">
+      <h2 class="intent">${pretty(d.intent)}</h2>
+      <p class="conf">${pct(d.confidence)} confidence</p>
+      ${rows}
+    </div>`;
+}
+
+box.addEventListener("input", sync);
+box.addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") classify(); });
+go.addEventListener("click", classify);
+$("clear").addEventListener("click", () => { box.value = ""; out.innerHTML = ""; sync(); box.focus(); });
+$("paste").addEventListener("click", async () => {
+  try { box.value = (await navigator.clipboard.readText()).slice(0, 2000); sync(); box.focus(); }
+  catch { box.focus(); }
+});
+sync();
+</script>
+</body>
+</html>

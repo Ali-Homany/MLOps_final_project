@@ -1,0 +1,88 @@
+name: CT - continuous training
+
+# Manual trigger simulates a new data delivery: pick the dataset version to train on.
+on:
+  workflow_dispatch:
+    inputs:
+      dataset_version:
+        description: "Dataset version (DVC snapshot) to validate and train on"
+        required: true
+        type: choice
+        options: [v1, v2]
+      model_name:
+        description: "Registered model name (use the -dev name for rehearsals)"
+        required: true
+        default: banking-intent-classifier
+      candidate_c:
+        description: "Candidate C hyperparameter (e.g. 0.01 for a deliberately weak candidate)"
+        required: true
+        default: "20"
+
+permissions:
+  contents: read
+
+# Never run two CT jobs on the same model at once (they would race on the champion alias).
+concurrency:
+  group: ct-${{ inputs.model_name }}
+  cancel-in-progress: false
+
+jobs:
+  train-and-promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DATASET_VERSION: ${{ inputs.dataset_version }}
+      MODEL_NAME: ${{ inputs.model_name }}
+      CANDIDATE_C: ${{ inputs.candidate_c }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
+      MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+      MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+      MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+    outputs:
+      outcome: ${{ steps.ct.outputs.outcome }}
+      previous_version: ${{ steps.ct.outputs.previous_version }}
+      champion_version: ${{ steps.ct.outputs.champion_version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      # Step 1: fetch the selected DVC snapshot from S3 and validate it
+      - name: Fetch dataset from S3 (DVC)
+        run: dvc pull data/eval.csv.dvc "data/train_${DATASET_VERSION}.csv.dvc"
+
+      - name: Validate data contract
+        run: python -m ml.validate --dataset-version "$DATASET_VERSION"
+
+      # Steps 2-4: score champion, retraining rule, train + compare, promote or keep
+      - name: Evaluate champion, retrain, compare, promote
+        id: ct
+        run: python -m ml.ct --dataset-version "$DATASET_VERSION" --C "$CANDIDATE_C"
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## CT run"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Dataset version | ${DATASET_VERSION} |"
+            echo "| Model | ${MODEL_NAME} |"
+            echo "| Outcome | ${{ steps.ct.outputs.outcome }} |"
+            echo "| Champion before | ${{ steps.ct.outputs.previous_version }} |"
+            echo "| Champion after | ${{ steps.ct.outputs.champion_version }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # TODO once the app runs on Render (pipeline 2):
+      #   - if outcome == promoted: call the Render deploy hook (refresh)
+      #   - wait for /ready, check /model-info == champion_version, run a live prediction
+      #   - on failure: python -m ml.registry set-champion --version <previous_version>,
+      #     refresh again and verify the restored version

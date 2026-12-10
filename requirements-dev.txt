@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+scikit-learn
+mlflow<3
+pandas
+pytest
+httpx
+ruff
+dvc[s3]
+python-dotenv

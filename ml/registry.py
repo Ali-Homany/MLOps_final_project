@@ -36,13 +36,20 @@ def set_champion(version: int, name: str = MODEL_NAME) -> None:
 
 
 def get_champion_version(name: str = MODEL_NAME) -> int | None:
-    """Return the version the champion alias points to, or None if there is none yet."""
+    """Return the version the champion alias points to, or None if there is none yet.
+
+    Reads the model's alias list instead of calling get_model_version_by_alias:
+    DagsHub answers a missing model or alias there with INVALID_PARAMETER_VALUE,
+    which cannot be told apart from a real error.
+    """
     try:
-        return int(MlflowClient().get_model_version_by_alias(name, CHAMPION_ALIAS).version)
+        model = MlflowClient().get_registered_model(name)
     except MlflowException as exc:
         if exc.error_code == "RESOURCE_DOES_NOT_EXIST":
-            return None
+            return None  # model not registered yet: first release
         raise  # auth or network problems must not look like "no champion"
+    version = model.aliases.get(CHAMPION_ALIAS)
+    return int(version) if version is not None else None
 
 
 def version_tags(version: int, name: str = MODEL_NAME) -> dict:

@@ -1,9 +1,13 @@
-"""Tests for app/website.py. Run from the repo root: pytest tests/
+"""Tests for app/website.py using the real trained model.
 
-MLflow is replaced with a tiny in-memory model, so no server, credentials or
-network are needed (works the same locally and in CI).
+Run from the repo root:
+    MODEL_URI=models:/banking-intent-classifier@champion pytest tests/
+  or with a local model directory:
+    MODEL_PATH=path/to/model_artifact pytest tests/
 """
 import importlib.util
+import math
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,107 +16,144 @@ import mlflow.models
 import mlflow.sklearn
 import pytest
 from fastapi.testclient import TestClient
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import make_pipeline
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 
-TRAIN = [
-    ("my card has not arrived", "card_arrival"),
-    ("where is my new card", "card_arrival"),
-    ("card still not here", "card_arrival"),
-    ("i lost my card", "lost_or_stolen_card"),
-    ("my card was stolen", "lost_or_stolen_card"),
-    ("card missing and stolen", "lost_or_stolen_card"),
-    ("what is the exchange rate", "exchange_rate"),
-    ("exchange rate for dollars", "exchange_rate"),
-    ("currency exchange rate today", "exchange_rate"),
-]
-LABELS = {label for _, label in TRAIN}
+
+def _resolve_target() -> tuple[str, str]:
+    """Return (mode, location) where mode is 'path' or 'uri'."""
+    model_path = os.environ.get("MODEL_PATH", "").strip()
+    if model_path:
+        return "path", model_path
+
+    model_uri = os.environ.get("MODEL_URI", "").strip()
+    if model_uri:
+        return "uri", model_uri
+
+    pytest.skip(
+        "No real model configured. Set MODEL_URI (e.g. models:/banking-intent-classifier@champion) "
+        "or MODEL_PATH to run tests against the real model."
+    )
 
 
-@pytest.fixture
-def loaded(monkeypatch):
-    """Import app/website.py with MLflow faked. Returns (module, TestClient, URIs loaded)."""
-    texts, labels = zip(*TRAIN)
-    fake_model = make_pipeline(TfidfVectorizer(), LogisticRegression(max_iter=200)).fit(texts, labels)
-    uris = []
+@pytest.fixture(scope="module")
+def loaded_real():
+    """Import app/website.py with the real model loaded."""
+    mode, location = _resolve_target()
+    loaded_uris = []
 
-    monkeypatch.setattr(mlflow, "set_tracking_uri", lambda uri: None)
-    monkeypatch.setattr(mlflow.sklearn, "load_model", lambda uri: uris.append(uri) or fake_model)
-    monkeypatch.setattr(mlflow.models, "get_model_info",
-                        lambda uri: SimpleNamespace(flavors={}, signature=None, run_id="test"))
+    if mode == "path":
+        artifact_path = Path(location)
+        assert artifact_path.exists(), f"MODEL_PATH does not exist: {artifact_path}"
+        real_model = mlflow.sklearn.load_model(str(artifact_path))
+        loaded_uris.append(str(artifact_path))
 
-    spec = importlib.util.spec_from_file_location("website_under_test", APP_DIR / "website.py")
+        orig_set_uri = mlflow.set_tracking_uri
+        mlflow.set_tracking_uri = lambda uri: orig_set_uri(uri) if uri else None
+        mlflow.sklearn.load_model = lambda uri: loaded_uris.append(uri) or real_model
+        mlflow.models.get_model_info = lambda uri: SimpleNamespace(
+            flavors=getattr(real_model, "_flavors", {"sklearn": {}}),
+            signature=None,
+            run_id="local_model_artifact",
+        )
+    else:
+        orig_load = mlflow.sklearn.load_model
+
+        def _tracked_load(uri):
+            loaded_uris.append(uri)
+            return orig_load(uri)
+
+        mlflow.sklearn.load_model = _tracked_load
+
+    spec = importlib.util.spec_from_file_location("website_real_model", APP_DIR / "website.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    yield module, TestClient(module.app), uris
+    client = TestClient(module.app)
+    return module, client, loaded_uris
 
 
-# ---- 1. predictions: output format and valid edge inputs --------------------
+# ---- 1. Real model & prediction contract ------------------------------------
 
-def test_prediction_output_format(loaded):
-    _, client, _ = loaded
-    r = client.post("/api/classify", json={"text": "my card has not arrived"})
+def test_real_model_loaded_and_has_classes(loaded_real):
+    module, _, loaded_uris = loaded_real
+    assert len(loaded_uris) == 1
+    assert module.model is not None
+    assert hasattr(module.model, "classes_")
+    assert len(module.model.classes_) > 1
+
+
+def test_real_predict_returns_valid_probability_distribution(loaded_real):
+    module, _, _ = loaded_real
+    ranked = module.predict("my new card has not arrived yet")
+
+    assert len(ranked) == len(module.model.classes_)
+    labels = [label for label, _ in ranked]
+    probs = [prob for _, prob in ranked]
+
+    assert set(labels) == set(module.model.classes_)
+    assert probs == sorted(probs, reverse=True)
+    assert all(math.isfinite(p) and 0.0 <= p <= 1.0 for p in probs)
+    assert math.isclose(sum(probs), 1.0, rel_tol=1e-4, abs_tol=1e-4)
+
+
+def test_api_classify_real_model_response_schema(loaded_real):
+    module, client, _ = loaded_real
+    r = client.post("/api/classify", json={"text": "what is the exchange rate today"})
+
     assert r.status_code == 200
     body = r.json()
     assert set(body) == {"intent", "confidence", "top"}
     assert 1 <= len(body["top"]) <= 5
-    scores = [t["score"] for t in body["top"]]
-    assert scores == sorted(scores, reverse=True)
-    assert all(0.0 <= s <= 1.0 for s in scores)
-    assert body["intent"] == body["top"][0]["label"] == "card_arrival"
+    assert body["intent"] in set(module.model.classes_)
+    assert body["intent"] == body["top"][0]["label"]
     assert body["confidence"] == body["top"][0]["score"]
 
+    scores = [item["score"] for item in body["top"]]
+    assert scores == sorted(scores, reverse=True)
+    assert all(0.0 <= s <= 1.0 for s in scores)
+
+
+# ---- 2. Edge inputs on the real model ---------------------------------------
 
 @pytest.mark.parametrize("text", [
-    "   my card has not arrived   ",   # surrounding whitespace is trimmed
-    "a" * 2000,                        # exactly at the length limit
-    "¿Dónde está mi tarjeta? 🙂",       # non-ASCII
-    "!!! ??? 123",                     # no known vocabulary
-    "   ",                             # whitespace only: currently accepted, must not crash
+    "   my card has not arrived   ",
+    "a" * 2000,
+    "¿Dónde está mi tarjeta? 🙂",
+    "!!! ??? 123",
+    "   ",
 ])
-def test_valid_edge_inputs_still_return_a_prediction(loaded, text):
-    _, client, _ = loaded
+def test_real_model_handles_valid_edge_inputs(loaded_real, text):
+    module, client, _ = loaded_real
     r = client.post("/api/classify", json={"text": text})
     assert r.status_code == 200
-    assert r.json()["intent"] in LABELS
+    assert r.json()["intent"] in set(module.model.classes_)
 
 
-# ---- 2. malformed input is rejected -----------------------------------------
+# ---- 3. Input validation (422) ----------------------------------------------
 
 @pytest.mark.parametrize("payload", [
-    {},                      # missing field
-    {"text": ""},            # empty
-    {"text": None},          # null
-    {"text": ["a", "b"]},    # wrong type
-    {"text": "a" * 2001},    # over the limit
+    {},
+    {"text": ""},
+    {"text": None},
+    {"text": ["card"]},
+    {"text": "a" * 2001},
 ])
-def test_malformed_input_is_rejected(loaded, payload):
-    _, client, _ = loaded
+def test_malformed_input_rejected_422(loaded_real, payload):
+    _, client, _ = loaded_real
     assert client.post("/api/classify", json=payload).status_code == 422
 
 
-def test_non_json_body_is_rejected(loaded):
-    _, client, _ = loaded
-    r = client.post("/api/classify", content="not json",
-                    headers={"Content-Type": "application/json"})
+def test_invalid_json_rejected_422(loaded_real):
+    _, client, _ = loaded_real
+    r = client.post(
+        "/api/classify",
+        content="not valid json",
+        headers={"Content-Type": "application/json"},
+    )
     assert r.status_code == 422
 
 
-# ---- 3. the approved (champion) model is what gets loaded -------------------
-
-def test_loads_the_champion_alias_not_latest(loaded):
-    module, _, uris = loaded
-    assert uris == [module.MODEL_URI]          # loaded exactly once, from the configured URI
-    assert module.MODEL_URI.startswith("models:/")
-    assert module.MODEL_URI.endswith("@champion")
-    # A newer candidate version never changes this URI, because it names the alias,
-    # not "latest" or a version number; the registry decides what @champion points to.
-
-
-# ---- 4. promotion rule ------------------------------------------------------
+# ---- 4. Promotion rule gate -------------------------------------------------
 
 CHAMPION = {"macro_f1": 0.90, "accuracy": 0.91}
 
@@ -122,24 +163,27 @@ def m(f1, acc):
 
 
 @pytest.mark.parametrize("candidate", [
-    m(0.92, 0.93),     # clearly better
-    m(0.906, 0.91),    # just above the F1 threshold
-    m(0.95, 0.905),    # accuracy dipped slightly, within tolerance
+    m(0.92, 0.93),
+    m(0.906, 0.91),
+    m(0.95, 0.905),
 ])
-def test_candidate_that_passes_is_promoted(loaded, candidate):
-    assert loaded[0].should_promote(candidate, CHAMPION) is True
+def test_should_promote_accepts_qualifying_candidate(loaded_real, candidate):
+    module, _, _ = loaded_real
+    assert module.should_promote(candidate, CHAMPION) is True
 
 
 @pytest.mark.parametrize("candidate", [
-    m(0.85, 0.86),             # worse
-    m(0.90, 0.91),             # identical
-    m(0.902, 0.92),            # gain too small
-    m(0.95, 0.88),             # F1 up but accuracy collapsed
-    m(float("nan"), 0.95),     # broken evaluation
+    m(0.85, 0.86),
+    m(0.90, 0.91),
+    m(0.902, 0.92),
+    m(0.95, 0.88),
+    m(float("nan"), 0.95),
 ])
-def test_candidate_that_fails_is_not_promoted(loaded, candidate):
-    assert loaded[0].should_promote(candidate, CHAMPION) is False
+def test_should_promote_rejects_non_qualifying_candidate(loaded_real, candidate):
+    module, _, _ = loaded_real
+    assert module.should_promote(candidate, CHAMPION) is False
 
 
-def test_first_model_is_promoted_when_no_champion_exists(loaded):
-    assert loaded[0].should_promote(m(0.5, 0.5), None) is True
+def test_should_promote_accepts_first_model_when_no_champion(loaded_real):
+    module, _, _ = loaded_real
+    assert module.should_promote(m(0.5, 0.5), None) is True

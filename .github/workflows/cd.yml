@@ -1,0 +1,85 @@
+name: CD - deploy to production
+
+# Every merge into main (a push to main) is deployed to Render.
+# Render builds the Docker image from this exact commit (deploy hook with ref=<sha>);
+# Actions then waits until the live app reports this commit and smoke-tests the public URL.
+#
+# Needs: secret RENDER_DEPLOY_HOOK_URL, variable APP_URL, and the MLFLOW_* secrets
+# (to look up which model version the registry's champion alias points to).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: # redeploy main by hand, e.g. after changing settings on Render
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-production
+  cancel-in-progress: false # never cancel a deploy halfway
+
+jobs:
+  build:
+    name: Build image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the production image
+        run: docker build -t "banking-web:${GITHUB_SHA}" .
+
+  deploy:
+    name: Deploy to Render & smoke test
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.APP_URL }}
+    env:
+      APP_URL: ${{ vars.APP_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check configuration
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          [ -n "$HOOK" ] || { echo "Secret RENDER_DEPLOY_HOOK_URL is not set"; exit 1; }
+          [ -n "$APP_URL" ] || { echo "Variable APP_URL is not set"; exit 1; }
+
+      - name: Trigger the Render deploy of this commit
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          code=$(curl -sS -o response.json -w "%{http_code}" -X POST "${HOOK}&ref=${GITHUB_SHA}")
+          echo "Render answered HTTP ${code}: $(cat response.json)"
+          # 200 = deploy started, 202 = queued behind a deploy already in progress
+          [ "$code" = "200" ] || [ "$code" = "202" ]
+
+      # Render only routes traffic to the new deploy once its health check (/ready) passes,
+      # so seeing this commit in /model-info means the new version is live and ready.
+      - name: Wait until the live app runs this commit
+        run: |
+          for i in $(seq 1 60); do # up to ~15 minutes: free-tier builds are slow
+            live=$(curl -sS --max-time 30 "${APP_URL}/model-info" 2>/dev/null \
+              | python3 -c 'import json, sys; print(json.load(sys.stdin).get("git_commit") or "")' 2>/dev/null || true)
+            if [ "$live" = "$GITHUB_SHA" ]; then echo "Live app runs ${GITHUB_SHA}"; exit 0; fi
+            echo "[$i/60] live commit: ${live:-unknown}; waiting for ${GITHUB_SHA}"
+            sleep 15
+          done
+          echo "The new deploy did not go live in time. Check the deploy logs on Render."
+          exit 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install smoke-test dependencies
+        run: pip install "mlflow-skinny==2.22.5"
+
+      - name: Smoke test the live app
+        env:
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+          MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+          MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+        run: python scripts/smoke_test.py "$APP_URL" --expect-commit "$GITHUB_SHA"

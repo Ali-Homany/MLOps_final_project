@@ -6,9 +6,9 @@ network are needed (works the same locally and in CI).
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 import mlflow
-import mlflow.models
 import mlflow.sklearn
 import pytest
 from fastapi.testclient import TestClient
@@ -32,6 +32,25 @@ TRAIN = [
 LABELS = {label for _, label in TRAIN}
 
 
+class FakeRegistry:
+    """Stands in for MlflowClient. Version 8 is a newer candidate; champion still points to 7."""
+
+    versions: ClassVar[dict] = {"7": {"champion"}, "8": set()}
+    lookups: ClassVar[list] = []
+
+    def get_model_version_by_alias(self, name, alias):
+        FakeRegistry.lookups.append((name, alias))
+        version = next(v for v, aliases in self.versions.items() if alias in aliases)
+        return SimpleNamespace(name=name, version=version)
+
+
+def import_website():
+    spec = importlib.util.spec_from_file_location("website_under_test", APP_DIR / "website.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 @pytest.fixture
 def loaded(monkeypatch):
     """Import app/website.py with MLflow faked. Returns (module, TestClient, URIs loaded)."""
@@ -39,14 +58,14 @@ def loaded(monkeypatch):
     fake_model = make_pipeline(TfidfVectorizer(), LogisticRegression(max_iter=200)).fit(texts, labels)
     uris = []
 
+    monkeypatch.delenv("MODEL_URI", raising=False)       # a value in the shell must not change the test
+    monkeypatch.setenv("RENDER_GIT_COMMIT", "abc123")
+    monkeypatch.setattr(FakeRegistry, "lookups", [])
+    monkeypatch.setattr(mlflow, "MlflowClient", FakeRegistry)
     monkeypatch.setattr(mlflow, "set_tracking_uri", lambda uri: None)
     monkeypatch.setattr(mlflow.sklearn, "load_model", lambda uri: uris.append(uri) or fake_model)
-    monkeypatch.setattr(mlflow.models, "get_model_info",
-                        lambda uri: SimpleNamespace(flavors={}, signature=None, run_id="test"))
 
-    spec = importlib.util.spec_from_file_location("website_under_test", APP_DIR / "website.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = import_website()
     yield module, TestClient(module.app), uris
 
 
@@ -103,13 +122,39 @@ def test_non_json_body_is_rejected(loaded):
 
 # ---- 3. the approved (champion) model is what gets loaded -------------------
 
-def test_loads_the_champion_alias_not_latest(loaded):
+def test_loads_the_champion_version_not_the_newer_candidate(loaded):
     module, _, uris = loaded
-    assert uris == [module.MODEL_URI]          # loaded exactly once, from the configured URI
-    assert module.MODEL_URI.startswith("models:/")
-    assert module.MODEL_URI.endswith("@champion")
-    # A newer candidate version never changes this URI, because it names the alias,
-    # not "latest" or a version number; the registry decides what @champion points to.
+    # the app asked the registry for the champion alias (not "latest")...
+    assert FakeRegistry.lookups == [(module.MODEL_NAME, "champion")]
+    # ...and loaded that concrete version once, even though version 8 is newer
+    assert module.MODEL_VERSION == "7"
+    assert module.MODEL_URI == f"models:/{module.MODEL_NAME}/7"
+    assert uris == [module.MODEL_URI]
+
+
+def test_model_uri_override_skips_the_registry(loaded, monkeypatch):
+    _, _, uris = loaded
+    monkeypatch.setenv("MODEL_URI", "/model")        # how CI starts the container with a test model
+    lookups_before = len(FakeRegistry.lookups)
+    module = import_website()
+    assert module.MODEL_URI == "/model"
+    assert module.MODEL_VERSION is None
+    assert uris[-1] == "/model"
+    assert len(FakeRegistry.lookups) == lookups_before
+
+
+def test_model_info_and_readiness(loaded, monkeypatch):
+    module, client, _ = loaded
+    info = client.get("/model-info").json()
+    assert info == {"model_name": module.MODEL_NAME, "alias": "champion", "model_version": "7",
+                    "model_uri": module.MODEL_URI, "git_commit": "abc123"}
+
+    r = client.get("/ready")
+    assert r.status_code == 200
+    assert r.json() == {"status": "ready", "model_version": "7"}
+
+    monkeypatch.setattr(module, "model", None)       # a model that cannot predict
+    assert client.get("/ready").status_code == 503
 
 
 # ---- 4. promotion rule ------------------------------------------------------

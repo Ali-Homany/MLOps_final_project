@@ -3,9 +3,10 @@ import os
 from pathlib import Path
 
 import mlflow
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from mlflow import MlflowClient
 from pydantic import BaseModel, Field
 
 # Configuration comes from environment variables (a local .env file, GitHub secrets
@@ -21,14 +22,26 @@ except ImportError:
 STATIC_DIR = Path(__file__).parent / "static"  # works from any working directory
 
 MODEL_NAME = os.environ.get("MODEL_NAME", "banking-intent-classifier")
-MODEL_URI = os.environ.get("MODEL_URI") or f"models:/{MODEL_NAME}@champion"
+CHAMPION_ALIAS = "champion"
+GIT_COMMIT = os.environ.get("RENDER_GIT_COMMIT")  # set by Render to the deployed commit
 
+
+def resolve_model() -> tuple[str, str | None]:
+    """Return (model URI, version) to load.
+
+    MODEL_URI, if set, is used as is (CI points it at a local test model).
+    Otherwise the champion alias is resolved to a concrete version, so the app
+    knows exactly which registry version it serves.
+    """
+    if os.environ.get("MODEL_URI"):
+        return os.environ["MODEL_URI"], None
+    version = MlflowClient().get_model_version_by_alias(MODEL_NAME, CHAMPION_ALIAS).version
+    return f"models:/{MODEL_NAME}/{version}", str(version)
+
+
+MODEL_URI, MODEL_VERSION = resolve_model()
 model = mlflow.sklearn.load_model(MODEL_URI)  # loaded once at startup
-info = mlflow.models.get_model_info(MODEL_URI)
-print(info.flavors)
-print(info.signature)
-print(info.run_id)
-print("TRACKING:", mlflow.get_tracking_uri())
+print(f"Loaded {MODEL_URI} (version {MODEL_VERSION}, commit {GIT_COMMIT})")
 
 app = FastAPI()
 
@@ -68,6 +81,28 @@ def classify(q: Query):
         "confidence": ranked[0][1],
         "top": [{"label": l, "score": s} for l, s in ranked],
     }
+
+
+@app.get("/model-info")
+def model_info():
+    """Which model this process serves, and which commit it was deployed from."""
+    return {
+        "model_name": MODEL_NAME,
+        "alias": CHAMPION_ALIAS,
+        "model_version": MODEL_VERSION,
+        "model_uri": MODEL_URI,
+        "git_commit": GIT_COMMIT,
+    }
+
+
+@app.get("/ready")
+def ready():
+    """200 only when the loaded model can actually make a prediction (Render health check)."""
+    try:
+        predict("readiness check")
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"model not ready: {exc}") from exc
+    return {"status": "ready", "model_version": MODEL_VERSION}
 
 
 @app.get("/")

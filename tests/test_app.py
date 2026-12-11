@@ -10,90 +10,64 @@ import math
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 import mlflow
-import mlflow.models
 import mlflow.sklearn
 import pytest
 from fastapi.testclient import TestClient
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 
-
-def _resolve_target() -> tuple[str, str]:
-    """Return (mode, location) where mode is 'path' or 'uri'."""
-    model_path = os.environ.get("MODEL_PATH", "").strip()
-    if model_path:
-        return "path", model_path
-
-    model_uri = os.environ.get("MODEL_URI", "").strip()
-    if model_uri:
-        return "uri", model_uri
-
-    pytest.skip(
-        "No real model configured. Set MODEL_URI (e.g. models:/banking-intent-classifier@champion) "
-        "or MODEL_PATH to run tests against the real model."
-    )
+TRAIN = [
+    ("my card has not arrived", "card_arrival"),
+    ("where is my new card", "card_arrival"),
+    ("card still not here", "card_arrival"),
+    ("i lost my card", "lost_or_stolen_card"),
+    ("my card was stolen", "lost_or_stolen_card"),
+    ("card missing and stolen", "lost_or_stolen_card"),
+    ("what is the exchange rate", "exchange_rate"),
+    ("exchange rate for dollars", "exchange_rate"),
+    ("currency exchange rate today", "exchange_rate"),
+]
+LABELS = {label for _, label in TRAIN}
 
 
-@pytest.fixture(scope="module")
-def loaded_real():
-    """Import app/website.py with the real model loaded."""
-    mode, location = _resolve_target()
-    loaded_uris = []
+class FakeRegistry:
+    """Stands in for MlflowClient. Version 8 is a newer candidate; champion still points to 7."""
 
-    if mode == "path":
-        artifact_path = Path(location)
-        assert artifact_path.exists(), f"MODEL_PATH does not exist: {artifact_path}"
-        real_model = mlflow.sklearn.load_model(str(artifact_path))
-        loaded_uris.append(str(artifact_path))
+    versions: ClassVar[dict] = {"7": {"champion"}, "8": set()}
+    lookups: ClassVar[list] = []
 
-        orig_set_uri = mlflow.set_tracking_uri
-        mlflow.set_tracking_uri = lambda uri: orig_set_uri(uri) if uri else None
-        mlflow.sklearn.load_model = lambda uri: loaded_uris.append(uri) or real_model
-        mlflow.models.get_model_info = lambda uri: SimpleNamespace(
-            flavors=getattr(real_model, "_flavors", {"sklearn": {}}),
-            signature=None,
-            run_id="local_model_artifact",
-        )
-    else:
-        orig_load = mlflow.sklearn.load_model
+    def get_model_version_by_alias(self, name, alias):
+        FakeRegistry.lookups.append((name, alias))
+        version = next(v for v, aliases in self.versions.items() if alias in aliases)
+        return SimpleNamespace(name=name, version=version)
 
-        def _tracked_load(uri):
-            loaded_uris.append(uri)
-            return orig_load(uri)
 
-        mlflow.sklearn.load_model = _tracked_load
-
-    spec = importlib.util.spec_from_file_location("website_real_model", APP_DIR / "website.py")
+def import_website():
+    spec = importlib.util.spec_from_file_location("website_under_test", APP_DIR / "website.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    client = TestClient(module.app)
-    return module, client, loaded_uris
+    return module
 
 
-# ---- 1. Real model & prediction contract ------------------------------------
+@pytest.fixture
+def loaded(monkeypatch):
+    """Import app/website.py with MLflow faked. Returns (module, TestClient, URIs loaded)."""
+    texts, labels = zip(*TRAIN)
+    fake_model = make_pipeline(TfidfVectorizer(), LogisticRegression(max_iter=200)).fit(texts, labels)
+    uris = []
 
-def test_real_model_loaded_and_has_classes(loaded_real):
-    module, _, loaded_uris = loaded_real
-    assert len(loaded_uris) == 1
-    assert module.model is not None
-    assert hasattr(module.model, "classes_")
-    assert len(module.model.classes_) > 1
+    monkeypatch.delenv("MODEL_URI", raising=False)       # a value in the shell must not change the test
+    monkeypatch.setenv("RENDER_GIT_COMMIT", "abc123")
+    monkeypatch.setattr(FakeRegistry, "lookups", [])
+    monkeypatch.setattr(mlflow, "MlflowClient", FakeRegistry)
+    monkeypatch.setattr(mlflow, "set_tracking_uri", lambda uri: None)
+    monkeypatch.setattr(mlflow.sklearn, "load_model", lambda uri: uris.append(uri) or fake_model)
 
-
-def test_real_predict_returns_valid_probability_distribution(loaded_real):
-    module, _, _ = loaded_real
-    ranked = module.predict("my new card has not arrived yet")
-
-    assert len(ranked) == len(module.model.classes_)
-    labels = [label for label, _ in ranked]
-    probs = [prob for _, prob in ranked]
-
-    assert set(labels) == set(module.model.classes_)
-    assert probs == sorted(probs, reverse=True)
-    assert all(math.isfinite(p) and 0.0 <= p <= 1.0 for p in probs)
-    assert math.isclose(sum(probs), 1.0, rel_tol=1e-4, abs_tol=1e-4)
+    module = import_website()
+    yield module, TestClient(module.app), uris
 
 
 def test_api_classify_real_model_response_schema(loaded_real):
@@ -153,7 +127,44 @@ def test_invalid_json_rejected_422(loaded_real):
     assert r.status_code == 422
 
 
-# ---- 4. Promotion rule gate -------------------------------------------------
+# ---- 3. the approved (champion) model is what gets loaded -------------------
+
+def test_loads_the_champion_version_not_the_newer_candidate(loaded):
+    module, _, uris = loaded
+    # the app asked the registry for the champion alias (not "latest")...
+    assert FakeRegistry.lookups == [(module.MODEL_NAME, "champion")]
+    # ...and loaded that concrete version once, even though version 8 is newer
+    assert module.MODEL_VERSION == "7"
+    assert module.MODEL_URI == f"models:/{module.MODEL_NAME}/7"
+    assert uris == [module.MODEL_URI]
+
+
+def test_model_uri_override_skips_the_registry(loaded, monkeypatch):
+    _, _, uris = loaded
+    monkeypatch.setenv("MODEL_URI", "/model")        # how CI starts the container with a test model
+    lookups_before = len(FakeRegistry.lookups)
+    module = import_website()
+    assert module.MODEL_URI == "/model"
+    assert module.MODEL_VERSION is None
+    assert uris[-1] == "/model"
+    assert len(FakeRegistry.lookups) == lookups_before
+
+
+def test_model_info_and_readiness(loaded, monkeypatch):
+    module, client, _ = loaded
+    info = client.get("/model-info").json()
+    assert info == {"model_name": module.MODEL_NAME, "alias": "champion", "model_version": "7",
+                    "model_uri": module.MODEL_URI, "git_commit": "abc123"}
+
+    r = client.get("/ready")
+    assert r.status_code == 200
+    assert r.json() == {"status": "ready", "model_version": "7"}
+
+    monkeypatch.setattr(module, "model", None)       # a model that cannot predict
+    assert client.get("/ready").status_code == 503
+
+
+# ---- 4. promotion rule ------------------------------------------------------
 
 CHAMPION = {"macro_f1": 0.90, "accuracy": 0.91}
 

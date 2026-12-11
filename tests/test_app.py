@@ -1,9 +1,13 @@
-"""Tests for app/website.py. Run from the repo root: pytest tests/
+"""Tests for app/website.py using the real trained model.
 
-MLflow is replaced with a tiny in-memory model, so no server, credentials or
-network are needed (works the same locally and in CI).
+Run from the repo root:
+    MODEL_URI=models:/banking-intent-classifier@champion pytest tests/
+  or with a local model directory:
+    MODEL_PATH=path/to/model_artifact pytest tests/
 """
 import importlib.util
+import math
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -12,9 +16,6 @@ import mlflow
 import mlflow.sklearn
 import pytest
 from fastapi.testclient import TestClient
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import make_pipeline
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 
@@ -69,54 +70,60 @@ def loaded(monkeypatch):
     yield module, TestClient(module.app), uris
 
 
-# ---- 1. predictions: output format and valid edge inputs --------------------
+def test_api_classify_real_model_response_schema(loaded_real):
+    module, client, _ = loaded_real
+    r = client.post("/api/classify", json={"text": "what is the exchange rate today"})
 
-def test_prediction_output_format(loaded):
-    _, client, _ = loaded
-    r = client.post("/api/classify", json={"text": "my card has not arrived"})
     assert r.status_code == 200
     body = r.json()
     assert set(body) == {"intent", "confidence", "top"}
     assert 1 <= len(body["top"]) <= 5
-    scores = [t["score"] for t in body["top"]]
-    assert scores == sorted(scores, reverse=True)
-    assert all(0.0 <= s <= 1.0 for s in scores)
-    assert body["intent"] == body["top"][0]["label"] == "card_arrival"
+    assert body["intent"] in set(module.model.classes_)
+    assert body["intent"] == body["top"][0]["label"]
     assert body["confidence"] == body["top"][0]["score"]
 
+    scores = [item["score"] for item in body["top"]]
+    assert scores == sorted(scores, reverse=True)
+    assert all(0.0 <= s <= 1.0 for s in scores)
+
+
+# ---- 2. Edge inputs on the real model ---------------------------------------
 
 @pytest.mark.parametrize("text", [
-    "   my card has not arrived   ",   # surrounding whitespace is trimmed
-    "a" * 2000,                        # exactly at the length limit
-    "¿Dónde está mi tarjeta? 🙂",       # non-ASCII
-    "!!! ??? 123",                     # no known vocabulary
-    "   ",                             # whitespace only: currently accepted, must not crash
+    "   my card has not arrived   ",
+    "a" * 2000,
+    "¿Dónde está mi tarjeta? 🙂",
+    "!!! ??? 123",
+    "   ",
 ])
-def test_valid_edge_inputs_still_return_a_prediction(loaded, text):
-    _, client, _ = loaded
+def test_real_model_handles_valid_edge_inputs(loaded_real, text):
+    module, client, _ = loaded_real
     r = client.post("/api/classify", json={"text": text})
     assert r.status_code == 200
-    assert r.json()["intent"] in LABELS
+    assert r.json()["intent"] in set(module.model.classes_)
 
 
-# ---- 2. malformed input is rejected -----------------------------------------
+# ---- 3. Input validation (422) ----------------------------------------------
 
 @pytest.mark.parametrize("payload", [
-    {},                      # missing field
-    {"text": ""},            # empty
-    {"text": None},          # null
-    {"text": ["a", "b"]},    # wrong type
-    {"text": "a" * 2001},    # over the limit
+    {},
+    {"text": ""},
+    {"text": None},
+    {"text": ["card"]},
+    {"text": "a" * 2001},
 ])
-def test_malformed_input_is_rejected(loaded, payload):
-    _, client, _ = loaded
+def test_malformed_input_rejected_422(loaded_real, payload):
+    _, client, _ = loaded_real
     assert client.post("/api/classify", json=payload).status_code == 422
 
 
-def test_non_json_body_is_rejected(loaded):
-    _, client, _ = loaded
-    r = client.post("/api/classify", content="not json",
-                    headers={"Content-Type": "application/json"})
+def test_invalid_json_rejected_422(loaded_real):
+    _, client, _ = loaded_real
+    r = client.post(
+        "/api/classify",
+        content="not valid json",
+        headers={"Content-Type": "application/json"},
+    )
     assert r.status_code == 422
 
 
@@ -167,24 +174,27 @@ def m(f1, acc):
 
 
 @pytest.mark.parametrize("candidate", [
-    m(0.92, 0.93),     # clearly better
-    m(0.906, 0.91),    # just above the F1 threshold
-    m(0.95, 0.905),    # accuracy dipped slightly, within tolerance
+    m(0.92, 0.93),
+    m(0.906, 0.91),
+    m(0.95, 0.905),
 ])
-def test_candidate_that_passes_is_promoted(loaded, candidate):
-    assert loaded[0].should_promote(candidate, CHAMPION) is True
+def test_should_promote_accepts_qualifying_candidate(loaded_real, candidate):
+    module, _, _ = loaded_real
+    assert module.should_promote(candidate, CHAMPION) is True
 
 
 @pytest.mark.parametrize("candidate", [
-    m(0.85, 0.86),             # worse
-    m(0.90, 0.91),             # identical
-    m(0.902, 0.92),            # gain too small
-    m(0.95, 0.88),             # F1 up but accuracy collapsed
-    m(float("nan"), 0.95),     # broken evaluation
+    m(0.85, 0.86),
+    m(0.90, 0.91),
+    m(0.902, 0.92),
+    m(0.95, 0.88),
+    m(float("nan"), 0.95),
 ])
-def test_candidate_that_fails_is_not_promoted(loaded, candidate):
-    assert loaded[0].should_promote(candidate, CHAMPION) is False
+def test_should_promote_rejects_non_qualifying_candidate(loaded_real, candidate):
+    module, _, _ = loaded_real
+    assert module.should_promote(candidate, CHAMPION) is False
 
 
-def test_first_model_is_promoted_when_no_champion_exists(loaded):
-    assert loaded[0].should_promote(m(0.5, 0.5), None) is True
+def test_should_promote_accepts_first_model_when_no_champion(loaded_real):
+    module, _, _ = loaded_real
+    assert module.should_promote(m(0.5, 0.5), None) is True

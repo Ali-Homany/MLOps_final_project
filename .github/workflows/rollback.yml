@@ -1,0 +1,68 @@
+name: Rollback champion
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_version:
+        description: "Version to roll back to (leave blank = current champion minus 1)"
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+  MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+  MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+  MODEL_NAME: banking-intent-classifier-dev
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install mlflow==2.22.5
+
+      - name: 1. Current champion (n) and target (n-1)
+        run: |
+          BEFORE=$(python -m ml.registry champion | awk '{print $NF}')
+          echo "current champion: v$BEFORE"
+          [[ "$BEFORE" =~ ^[0-9]+$ ]] || { echo "no champion found"; exit 1; }
+          TARGET="${{ inputs.target_version }}"
+          TARGET="${TARGET:-$((BEFORE - 1))}"
+          [[ "$TARGET" =~ ^[0-9]+$ ]] && [ "$TARGET" -ge 1 ] && [ "$TARGET" -lt "$BEFORE" ] \
+            || { echo "invalid rollback target: '$TARGET'"; exit 1; }
+          echo "BEFORE=$BEFORE" >> "$GITHUB_ENV"
+          echo "TARGET=$TARGET" >> "$GITHUB_ENV"
+
+      - name: 2. Set champion to the target
+        run: python -m ml.registry set-champion --version "$TARGET"
+
+      - name: 3. Verify the champion is now the target
+        run: |
+          AFTER=$(python -m ml.registry champion | awk '{print $NF}')
+          echo "champion now: v$AFTER"
+          test "$AFTER" = "$TARGET"
+
+      - name: 4. Open a PR recording the rollback
+        run: |
+          BRANCH="rollback/v${BEFORE}-to-v${TARGET}-${{ github.run_id }}"
+          echo "- $(date -u '+%F %T') UTC: champion v$BEFORE -> v$TARGET (run ${{ github.run_id }})" >> ROLLBACK_LOG.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add ROLLBACK_LOG.md
+          git commit -m "rollback: champion v$BEFORE -> v$TARGET"
+          git push origin "$BRANCH"
+          gh pr create --base main --head "$BRANCH" \
+            --title "Rollback champion v$BEFORE -> v$TARGET" \
+            --body "Champion alias moved from v$BEFORE to v$TARGET by workflow run ${{ github.run_id }}. Restart or redeploy the app to load it."
